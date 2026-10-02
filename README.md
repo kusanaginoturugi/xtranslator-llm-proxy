@@ -82,8 +82,10 @@ OpenAI_ArrayTimePause=0
 
 `OpenAI_CharLimit` を超える文字列は xTranslator が送る前に捨てる（「API の文字数上限を越えているため一部の文字列は無視されます」）。
 
-xTranslator は応答を約 20 秒しか待たない（設定項目なし）。約 2700 文字の本で 16 秒程度なので、それより長い文は 1 回目は切断されて訳が反映されない。
-プロキシは切断後も訳を最後まで作ってキャッシュするので、**もう一度同じ文を翻訳すれば即座に反映される**。
+xTranslator は応答を約 20 秒しか待たない（設定項目なし）。ただしデータが届いている間は待つので、
+`XTRANSLATOR_KEEPALIVE`（サービスでは 5 秒）を設定すると、訳に時間がかかるときは先にヘッダーを返し、空白を流して接続を保つ。
+約 5300 文字の本（33 秒）でも 1 回目で反映される。
+切断された場合も、プロキシは訳を最後まで作ってキャッシュするので、もう一度同じ文を翻訳すれば即座に反映される。
 
 ## Workflow
 
@@ -94,7 +96,7 @@ xTranslator は辞書の完全一致だけ、残りは全部このプロキシ�
 3. 残りの未翻訳を API 翻訳（OpenAI 枠 = このプロキシ）で一括翻訳する
    - xTranslator が拾わなかった完全一致も、プロキシが辞書から返す（ログのラベルは `glossary`）
    - 訳した名前や文は作業中辞書に入って、同じ mod の以降の訳に使われる
-4. 反映されなかった長文（約 20 秒の timeout）は、もう一度翻訳すればキャッシュから返る
+4. 反映されなかった長文（`XTRANSLATOR_KEEPALIVE` なしで約 20 秒の timeout）は、もう一度翻訳すればキャッシュから返る
 5. 訳を確認・修正して、mod 1 本分が終わったら辞書を保存する
    - 保存するとスナップショットが書き出し直され、作業中辞書は空になる
 
@@ -142,6 +144,7 @@ scripts/try.sh 8091 < scripts/samples.txt
 | `XTRANSLATOR_UPSTREAM_TIMEOUT` | `30` | 秒。read timeout は `これ + max_tokens/25` 秒。超えたら原文をそのまま返す |
 | `XTRANSLATOR_RETRIES` | `1` | 検証 NG 時の再試行回数 |
 | `XTRANSLATOR_CLIENT_BUDGET` | `18` | 秒。再試行してもこの時間に収まりそうなときだけ再試行する（xTranslator は約 20 秒で切断する） |
+| `XTRANSLATOR_KEEPALIVE` | `0` | 秒。訳がこれで終わらなければ先に `200` とヘッダー（chunked）を返し、同じ間隔で空白を流す。`0` で無効 |
 | `XTRANSLATOR_GLOSSARY_LIMIT` | `40` | プロンプトに入れる用語の上限 |
 | `XTRANSLATOR_EXAMPLE_LIMIT` | `3` | プロンプトに入れる類似例文の数（0 で無効） |
 | `XTRANSLATOR_CACHE` | `~/.cache/llama-openai-proxy/translations.jsonl` | 空文字で無効 |

@@ -27,6 +27,8 @@ RETRIES = env("RETRIES", "1").to_i
 # xTranslator (Delphi REST) は約 20 秒で接続を切る。この秒数に収まりそうなときだけ再試行する
 CLIENT_BUDGET = env("CLIENT_BUDGET", "18").to_f
 WARMUP = env("WARMUP", "1") != "0"
+# 訳がこの秒数で終わらなければ先にヘッダーを返し、同じ間隔で空白を流して接続を保つ。0 で無効
+KEEPALIVE = env("KEEPALIVE", "0").to_f
 
 DICTIONARY_PATH = File.expand_path(env("DICTIONARY", "~/.local/share/llama-openai-proxy/dictionary.jsonl"))
 SESSION_PATH = env("SESSION", File.expand_path("~/.local/share/llama-openai-proxy/session.jsonl"))
@@ -394,9 +396,25 @@ def read_request(sock)
   [request_line, headers, body.force_encoding(Encoding::UTF_8)]
 end
 
-def write_response(sock, status, body)
-  reason = status == 200 ? "OK" : "Error"
+STREAM_HEAD = "HTTP/1.1 200 OK\r\n" \
+              "Content-Type: application/json; charset=utf-8\r\n" \
+              "Transfer-Encoding: chunked\r\n" \
+              "Connection: close\r\n\r\n"
+
+def write_chunk(sock, bytes)
+  sock.write "#{bytes.bytesize.to_s(16)}\r\n#{bytes}\r\n"
+end
+
+# ヘッダー送信後は status を変えられないので、本文を最後のチャンクとして送って閉じる
+def write_response(sock, status, body, streaming: false)
   bytes = body.b
+  if streaming
+    write_chunk(sock, bytes)
+    sock.write "0\r\n\r\n"
+    return
+  end
+
+  reason = status == 200 ? "OK" : "Error"
   sock.write "HTTP/1.1 #{status} #{reason}\r\n"
   sock.write "Content-Type: application/json; charset=utf-8\r\n"
   sock.write "Content-Length: #{bytes.bytesize}\r\n"
@@ -411,6 +429,35 @@ end
 
 def upstream_timeout_error?(error)
   error.is_a?(Net::OpenTimeout) || error.is_a?(Net::ReadTimeout)
+end
+
+# xTranslator は約 20 秒で切断するので、長くかかる訳の間は空白 (JSON の前に置いても有効) を流す。
+# ヘッダーを送ったら block を呼ぶ。切断されても訳は最後まで作ってキャッシュに入れる。
+def translate_keeping_alive(sock, source_text)
+  return translate(source_text) unless KEEPALIVE.positive?
+
+  worker = Thread.new { translate(source_text) }
+  worker.report_on_exception = false
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  until worker.join(KEEPALIVE)
+    begin
+      unless started.nil?
+        sock.write STREAM_HEAD
+        yield
+        warn "keepalive: streaming after #{(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(1)}s"
+        started = nil
+      end
+      write_chunk(sock, " ")
+    rescue => e
+      raise unless client_disconnected?(e)
+
+      worker.join rescue nil
+      raise
+    end
+  end
+
+  worker.value
 end
 
 # ---- logging ----
@@ -470,6 +517,8 @@ end
 
 loop do
   sock = server.accept
+  streaming = false
+  raw_source = nil
 
   begin
     request_line, headers, body = read_request(sock)
@@ -486,22 +535,26 @@ loop do
     source_text = raw_source.gsub("\r\n", "\n")
 
     begin
-      translated, label = translate(source_text)
+      translated, label = translate_keeping_alive(sock, source_text) { streaming = true }
     rescue => e
       raise unless upstream_timeout_error?(e)
 
       warn "upstream timeout (base #{UPSTREAM_TIMEOUT}s): #{model_for_source_text(source_text)}"
       log_brief_translation(source_text, source_text, "timeout")
-      write_response(sock, 200, completion_response(raw_source, "timeout", "length"))
+      write_response(sock, 200, completion_response(raw_source, "timeout", "length"), streaming: streaming)
       next
     end
 
     log_brief_translation(source_text, translated, label)
-    write_response(sock, 200, completion_response(translated.gsub(/\r?\n/, eol), label))
+    write_response(sock, 200, completion_response(translated.gsub(/\r?\n/, eol), label), streaming: streaming)
   rescue UpstreamError => e
     warn "proxy error: #{e.message}"
     begin
-      write_response(sock, e.status, e.body.to_s)
+      if streaming
+        write_response(sock, 200, completion_response(raw_source, "error", "length"), streaming: true)
+      else
+        write_response(sock, e.status, e.body.to_s)
+      end
     rescue => write_error
       raise write_error unless client_disconnected?(write_error)
     end
@@ -514,7 +567,11 @@ loop do
     warn "proxy error: #{e.class}: #{e.message}"
     warn e.backtrace.first(5).join("\n")
     begin
-      write_response(sock, 500, JSON.dump(error: e.message))
+      if streaming
+        write_response(sock, 200, completion_response(raw_source.to_s, "error", "length"), streaming: true)
+      else
+        write_response(sock, 500, JSON.dump(error: e.message))
+      end
     rescue => write_error
       raise write_error unless client_disconnected?(write_error)
 

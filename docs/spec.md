@@ -90,6 +90,9 @@ temperature 0 なので同じプロンプトなら同じ出力になり、問題
 - upstream が 200 以外: そのステータスと本文を返す
 - xTranslator 側の切断（`EPIPE` / `ECONNRESET`）: ログだけ出して続行
   - xTranslator（Delphi REST クライアント）は約 20 秒で切断する。訳は切断後も最後まで作ってキャッシュに入るので、同じ文を再翻訳すれば即座に返る
+- `XTRANSLATOR_KEEPALIVE` が正のとき: 訳がその秒数で終わらなければ、先に `200` と `Transfer-Encoding: chunked` のヘッダーを返し、同じ間隔で空白 1 バイトのチャンクを流す（JSON の前の空白は有効）。終わったら JSON を最後のチャンクとして送る
+  - xTranslator はデータが届いている間は切断しない（実機で 33 秒の応答を確認）
+  - ヘッダー送信後のエラーや upstream timeout では、ステータスを変えられないので原文をそのまま返す（`finish_reason: length`、ラベル `error` / `timeout`）
 
 ## モデル選定（2026-09-30）
 

@@ -1,5 +1,23 @@
 # Work Log
 
+## 2026-10-02 長文で xTranslator の 20 秒切断を回避
+
+Findings:
+
+- 長い本（`A Brief History of the Empire Part One`、5340 文字・34 行）は生成に 31 秒かかり、約 20 秒で xTranslator に切断されて（`EPIPE`）反映されなかった。シセロの日記（21.7 秒、24.1 秒）も同じ。
+- 切断後は、同じバッチの残りの本がプロキシに届かなかった。xTranslator がそこで止めた可能性が高い（要確認）。
+- `xTranslator.exe` は `TRESTClient` / `THTTPClient`（WinHTTP）を使っていて、timeout の設定項目はない。
+
+Record:
+
+- `XTRANSLATOR_KEEPALIVE`（秒、既定 0）を追加した。訳が終わらなければ先に `200` と chunked のヘッダーを返し、空白を流して接続を保つ。サービスでは 5 秒。
+- 実機確認: 32.8 秒と 33.3 秒の本が切断されずに反映された。
+
+Handoff:
+
+- 34 行の本が 31 行で返っていた（冒頭のタイトル行が結合された）。この訳はキャッシュに残っている。行数ずれの訳を xTranslator がどう扱うかは未確認。
+- 上流の `finish_reason` を見ていないので、`max_tokens`（最大 8192）で切れた訳もそのまま採用・キャッシュされる。
+
 ## 2026-10-01 実運用ログの分析と検証の改善
 
 Findings（812 リクエスト / 1620 行）:
@@ -101,7 +119,7 @@ Record（xTranslator 実機確認）:
 Handoff:
 
 - プロキシは `systemctl --user` で常駐中。コードを変えたら `systemctl --user restart llama-openai-proxy`。ログは `journalctl --user -u llama-openai-proxy -f -o cat`。
-- 約 2700 文字を超える文は、1 回目は xTranslator の timeout に間に合わない。再翻訳すればキャッシュから返る。根本的に直すなら、応答を chunked で少しずつ送って接続を保つ方法がある（Delphi 側で効くかは未検証）。
+- 約 2700 文字を超える文は、1 回目は xTranslator の timeout に間に合わない。再翻訳すればキャッシュから返る。根本的に直すなら、応答を chunked で少しずつ送って接続を保つ方法がある（Delphi 側で効くかは未検証）。→ 2026-10-02 に `XTRANSLATOR_KEEPALIVE` で対応済み。
 - 未検証: `prefs_vocab_*.ini` の `|1` が「無効」を意味するという前提（旧実装からの引き継ぎ）。
 - `~/.local/bin/llama-openai-proxy.rb` はリポジトリへの symlink にした（7/13 の古い版は置き換え済み）。
 - 今後の候補: 類似例文の選び方を embedding（`embeddinggemma-300M` が router にある）に置き換える。キャッシュのキーに辞書の版を含める。
