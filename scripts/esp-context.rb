@@ -65,6 +65,7 @@ def speaker_of(info, plugin, npcs, voices)
     equal = c.op.zero? && c.value == 1.0
     case c.function
     when Esp::GET_IS_ID
+      next if c.param.zero? # an empty condition (no NPC chosen), seen next to a real one
       n = npcs[plugin.global(c.param)]
       out[:npc] << (n ? n.slice(:edid, :name, :female, :voice) : { formid: format('%08X', c.param) }) if equal
     when Esp::GET_IS_SEX then out[:sex] = (c.param == 1) == equal ? 'female' : 'male'

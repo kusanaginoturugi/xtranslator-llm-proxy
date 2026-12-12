@@ -309,3 +309,6 @@ Handoff:
 - 確認：別ポートのプロキシ（キャッシュと作業中辞書なし）で Sofia の行・Lars（少年）の行・主人公の選択肢・掛け言葉の行・普通の名前を訳した。
   「Don't look at me. I'm not taking the blame.」→「私を見ないで。責任を取るつもりはないわ。」、掛け言葉の行は override、「Iron Sword」は glossary。
 - `scripts/match-terms.rb`：プロキシの用語集を外のスクリプトから引く（候補作りで Dragonborn を「ドニズド」と作られたため）。
+- 本番のプロキシで Sofia の全文字列（1,564）を訳し直した（`local-llm-video/episodes/ep14/demo/retranslate.py`）。LLM 1,390・人の訳 106・辞書 67。
+  Sofia のセリフ 1,295 行で、男言葉は 10 月の訳の 179 行 → 4 行。残った 3 行は `GetIsID` の中身が空（formid 0）の条件が並んでいて話者が「2 人」になり、検査が効かなかった。
+  `esp-context.rb` で空の条件を飛ばすようにして解消（もう 1 行は再試行でも「貴様」が残ったので人の訳）。
