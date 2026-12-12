@@ -8,6 +8,8 @@ Type=simple
 WorkingDirectory=%h/src/xtranslator-llm-proxy
 # ログイン直後に VRAM を掴まないよう、モデルは最初のリクエストでロードする
 Environment=XTRANSLATOR_WARMUP=0
+# 主人公（プレイヤー）の選択肢の口調。セリフの多い MOD は男性キャラで遊ぶ人が多い前提（2026-12-12、制作者）
+Environment=XTRANSLATOR_PLAYER_SEX=male
 ExecStart=/usr/bin/ruby %h/src/xtranslator-llm-proxy/xtranslator-llm-proxy.rb --brief
 Restart=on-failure
 RestartSec=3
