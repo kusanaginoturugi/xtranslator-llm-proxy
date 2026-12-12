@@ -115,6 +115,15 @@ xTranslator は辞書の完全一致だけ、残りは全部このプロキシ�
 5. 訳を確認・修正して、mod 1 本分が終わったら辞書を保存する
    - 保存するとスナップショットが書き出し直され、作業中辞書は空になる
 
+### セリフの多い MOD（フォロワーなど）
+
+1. コンテキスト表を作る：`scripts/esp-context.rb <原本の .esp> --master <Data/Skyrim.esm> > ~/.local/share/xtranslator-llm-proxy/plugins/<MOD>.jsonl`
+2. 必要ならキャラ設定を `~/.local/share/xtranslator-llm-proxy/characters/<NPC の EditorID>.md` に書く（LLM に全セリフを読ませて作り、人が直す）
+3. xTranslator では辞書の完全一致を当てずに、全部プロキシに回す（完全一致を当てると、公式訳の男言葉がそのまま女性のセリフに入る）
+4. 掛け言葉など人が決めた訳は `overrides.jsonl` に入れる
+
+詳しくは [docs/spec.md](docs/spec.md) の「セリフのコンテキスト」。
+
 ## Dictionary
 
 プロキシは SST を直接読まない。`xtranslator-llm-proxy-dict` 側の再生成スクリプトが書き出した
@@ -297,6 +306,10 @@ BENCH_DICTIONARY=1 XTRANSLATOR_DICTIONARY=~/src/xtranslator-llm-proxy-dict/dicti
 | `XTRANSLATOR_SESSION` | `~/.local/share/xtranslator-llm-proxy/session.jsonl` | 作業中辞書。空文字で無効 |
 | `XTRANSLATOR_SESSION_EXAMPLE_LIMIT` | `2` | 類似例文のうち作業中辞書から優先して入れる件数 |
 | `XTRANSLATOR_GLOSSARY_PREPEND` | リポジトリ内 `xtranslator-glossary.local.tsv` | `:` 区切りで複数可 |
+| `XTRANSLATOR_PLUGINS` | `~/.local/share/xtranslator-llm-proxy/plugins/*.jsonl` | セリフのコンテキスト表（`scripts/esp-context.rb` の出力）。`:` 区切りで複数可、glob 可 |
+| `XTRANSLATOR_CHARACTERS` | `~/.local/share/xtranslator-llm-proxy/characters` | キャラ設定 `<NPC の EditorID>.md` を置くフォルダ |
+| `XTRANSLATOR_OVERRIDES` | `~/.local/share/xtranslator-llm-proxy/overrides.jsonl` | 人の訳。原文が一致すれば最優先で返す |
+| `XTRANSLATOR_PLAYER_SEX` | 空 | 主人公の性別（`male` / `female`）。空なら男女どちらでも通る言葉にする |
 
 ## 長文をクラウド LLM へ
 

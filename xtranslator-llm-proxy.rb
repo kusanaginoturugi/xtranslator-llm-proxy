@@ -8,6 +8,7 @@ require "openssl"
 require "socket"
 require "time"
 require "uri"
+require_relative "lib/context"
 require_relative "lib/dictionary"
 require_relative "lib/unwanted-han"
 
@@ -55,6 +56,14 @@ EXAMPLE_SIMILARITY = env("EXAMPLE_SIMILARITY", "0") == "1"
 CACHE_PATH = env("CACHE", File.expand_path("~/.cache/xtranslator-llm-proxy/translations.jsonl"))
 PROMPT_VERSION = EXAMPLE_SIMILARITY ? "3-similarity" : "3"
 UNWANTED_SCRIPT = Regexp.union(/[\p{Hangul}\p{Thai}\p{Cyrillic}]/, UnwantedHan::PATTERN)
+
+# セリフのコンテキスト（話者・前後のセリフ）。scripts/esp-context.rb の出力を PLUGINS に置く
+PLUGINS = env("PLUGINS", File.expand_path("~/.local/share/xtranslator-llm-proxy/plugins/*.jsonl"))
+CHARACTERS = File.expand_path(env("CHARACTERS", "~/.local/share/xtranslator-llm-proxy/characters"))
+OVERRIDES = File.expand_path(env("OVERRIDES", "~/.local/share/xtranslator-llm-proxy/overrides.jsonl"))
+# 主人公の性別（male / female）。空なら男女どちらでも通る言葉にする
+PLAYER_SEX = env("PLAYER_SEX", "")
+CONTEXT = DialogueContext.new(tables: PLUGINS.split(":"), characters_dir: CHARACTERS, overrides_path: OVERRIDES)
 
 DICTIONARY = Dictionary.new(
   snapshot: DICTIONARY_PATH,
@@ -147,7 +156,59 @@ CACHE = TranslationCache.new(CACHE_PATH)
 
 # ---- prompt ----
 
-def build_prompt(text, terms, examples, problems = [])
+# セリフの訳に足す指示。prompt: プロンプトの文、forbidden: 訳に出たら直させる言葉
+Dialogue = Struct.new(:prompt, :forbidden, keyword_init: true)
+MASCULINE = /俺|オレ|おれ|僕|ボク|だぜ|ぜ[。！!？?」…]|ぜ\z|だぞ|じゃねえ|ねえよ|てめえ|貴様/
+FEMININE = /わよ|のよ|かしら|わね|だわ|あたし/
+
+def describe_line(line)
+  if line.player?
+    who = case PLAYER_SEX
+          when "female" then "The player character is a woman."
+          when "male" then "The player character is a man."
+          else "The player character may be a man or a woman: use speech that suits both (no 俺, no わよ)."
+          end
+    return "a dialogue choice the player character says aloud. #{who}"
+  end
+
+  speaker = line.speaker
+  text = +"a line #{speaker&.name || 'an NPC'} says aloud"
+  child = speaker&.voice.to_s.include?("Child")
+  case line.sex
+  when "female" then text << " (#{child ? 'a girl' : 'a woman'}). Use #{child ? "a girl's" : "a woman's"} speech, never masculine speech (俺, ぜ, だぞ, 貴様)"
+  when "male" then text << " (#{child ? 'a boy' : 'a man'}). Use #{child ? "a boy's" : "a man's"} speech"
+  end
+  text << "."
+  text << "\nThe line before: #{line.prev}" if line.prev
+  text << "\nThe line after: #{line.next}" if line.next
+  if line.sheet
+    text << "\nCharacter sheet for #{speaker.name} (use it only for tone and wording; do not add anything the English does not say):\n#{line.sheet}"
+  end
+  text
+end
+
+# 訳す行のコンテキスト。どの行にも無ければ nil
+def dialogue_for(text)
+  lines = text.split(/\r?\n/, -1)
+  contexts = lines.map { |l| l.strip.empty? ? nil : CONTEXT[l] }
+  return nil if contexts.none?
+
+  head = "Context: this text is spoken dialogue, not narration or a UI label. Translate it as natural spoken Japanese, " \
+         "and drop subject pronouns such as 私は where Japanese speakers would omit them."
+  body = if lines.length == 1
+           "This is #{describe_line(contexts.first)}"
+         else
+           contexts.each_with_index.filter_map { |c, i| "Line #{i + 1} is #{describe_line(c)}" if c }.join("\n")
+         end
+  sexes = contexts.compact.map { |c| c.player? ? PLAYER_SEX : c.sex }.uniq
+  forbidden = case sexes
+              when ["female"] then MASCULINE
+              when [""] then Regexp.union(MASCULINE, FEMININE)
+              end
+  Dialogue.new(prompt: "#{head}\n#{body}", forbidden: forbidden)
+end
+
+def build_prompt(text, terms, examples, problems = [], dialogue = nil)
   sections = []
   sections << <<~RULES.chomp
     You are a professional English (en) to Japanese (ja) translator for the video game #{GAME_TITLE}.
@@ -164,12 +225,16 @@ def build_prompt(text, terms, examples, problems = [])
   end
 
   unless examples.empty?
-    sections << "Reference translations of similar lines (official localization and earlier translations). Follow their wording:\n" +
+    header = "Reference translations of similar lines (official localization and earlier translations). Follow their wording"
+    header += ", but keep the speaker's own tone even where theirs differs" if dialogue
+    sections << "#{header}:\n" +
                 examples.map do |source, target, similarity|
                   prefix = "Approximate text similarity: #{similarity}%\n" if similarity
                   "#{prefix}English: #{source}\nJapanese: #{target}"
                 end.join("\n\n")
   end
+
+  sections << dialogue.prompt if dialogue
 
   unless problems.empty?
     sections << "Your previous translation had these problems. Fix them:\n" + problems.map { |p| "- #{p}" }.join("\n")
@@ -252,8 +317,11 @@ end
 
 def normalize_ja(text) = text.to_s.gsub(/[\s・=＝]/, "")
 
-def problems_in(output, source_text, terms)
+def problems_in(output, source_text, terms, dialogue = nil)
   problems = []
+  if dialogue&.forbidden && (words = output.scan(dialogue.forbidden).uniq).any?
+    problems << "Wrong speech for this speaker: #{words.join(', ')}. Rewrite in the speaker's own speech."
+  end
   source_lines = source_text.split(/\r?\n/, -1).length
   output_lines = output.split(/\r?\n/, -1).length
   problems << "The source has #{source_lines} lines but the translation has #{output_lines} lines." if source_lines != output_lines
@@ -322,7 +390,7 @@ end
 
 # LLM で訳す。問題があれば指摘付きで再試行し、問題の少ない方を採る。
 # 戻り値: [訳文, 残った問題]
-def translate_with_llm(model, text, upstream = DEFAULT_UPSTREAM)
+def translate_with_llm(model, text, upstream = DEFAULT_UPSTREAM, dialogue = nil)
   terms = DICTIONARY.match_terms(text, limit: GLOSSARY_LIMIT)
   examples = DICTIONARY.similar_examples(text, limit: EXAMPLE_LIMIT, session_limit: SESSION_EXAMPLE_LIMIT,
                                          with_similarity: EXAMPLE_SIMILARITY)
@@ -332,7 +400,7 @@ def translate_with_llm(model, text, upstream = DEFAULT_UPSTREAM)
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
   (RETRIES + 1).times do |attempt|
-    prompt = build_prompt(text, terms, examples, problems)
+    prompt = build_prompt(text, terms, examples, problems, dialogue)
     log_verbose("---- upstream prompt #{model} (attempt #{attempt + 1}) ----", prompt)
 
     response = upstream_chat(model, prompt, max_tokens, upstream)
@@ -340,7 +408,7 @@ def translate_with_llm(model, text, upstream = DEFAULT_UPSTREAM)
 
     content = JSON.parse(response.body).dig("choices", 0, "message", "content").to_s
     output = sanitize(content, text)
-    problems = problems_in(output, text, terms)
+    problems = problems_in(output, text, terms, dialogue)
     log_verbose("---- llama.cpp output (attempt #{attempt + 1}) ----", content, "problems: #{problems.inspect}")
 
     best = [output, problems] if best.nil? || problems.length < best[1].length
@@ -372,12 +440,22 @@ end
 # 1 リクエスト分を訳す。戻り値: [訳文, ログ用ラベル]
 def translate(source_text)
   DICTIONARY.refresh!
+  CONTEXT.refresh!
 
-  whole = DICTIONARY.lookup(source_text)
+  # 人が訳した行（overrides）が最優先。セリフは辞書の訳をそのまま返さない（話者の口調に合わせて LLM が訳す）
+  override = CONTEXT.override(source_text)
+  return [override, "override"] if override
+
+  spoken = ->(line) { CONTEXT[line] }
+  whole = DICTIONARY.lookup(source_text) unless spoken.(source_text)
   return [whole, "glossary"] if whole
 
   lines = source_text.split(/\r?\n/, -1)
-  resolved = lines.map { |line| line.strip.empty? ? line : DICTIONARY.lookup(line) }
+  resolved = lines.map do |line|
+    next line if line.strip.empty?
+
+    CONTEXT.override(line) || (spoken.(line) ? nil : DICTIONARY.lookup(line))
+  end
   pending = lines.each_index.reject { |i| resolved[i] }
   return [resolved.join("\n"), "glossary"] if pending.empty?
 
@@ -387,26 +465,30 @@ def translate(source_text)
   text = partial ? pending.map { |i| lines[i] }.join("\n") : source_text
   long = long_text?(text)
   model, upstream = LONG_MODEL, LONG_UPSTREAM if long
+  dialogue = dialogue_for(text)
+  # コンテキストが変われば訳も変わるので、キャッシュはコンテキストごと
+  cache_text = dialogue ? "#{text}\n\u0000#{dialogue.prompt}" : text
 
   # 長文用の上流を足す前にローカルで訳した分も使う
-  if (cached = CACHE[model, text] || (long && CACHE[local_model, text]))
+  if (cached = CACHE[model, cache_text] || (long && CACHE[local_model, cache_text]))
     output = cached
     label = "cache"
   else
     begin
-      output, problems = translate_with_llm(model, text, upstream)
+      output, problems = translate_with_llm(model, text, upstream, dialogue)
     rescue UpstreamError, SystemCallError, SocketError, OpenSSL::SSL::SSLError => e
       raise unless long
 
       # 回数制限 (429) などで長文用の上流が使えないときはローカルで訳す
       warn "long upstream failed, fall back to #{local_model}: #{e.class}: #{e.message.gsub(/\s+/, " ")}"
       model, upstream = local_model, DEFAULT_UPSTREAM
-      output, problems = translate_with_llm(model, text, upstream)
+      output, problems = translate_with_llm(model, text, upstream, dialogue)
     end
     # temperature 0 なので再実行しても同じ結果。問題が残っても保存し、xTranslator が
     # timeout で切った長文も次のリクエストで即返せるようにする
-    CACHE.store(model, text, output)
-    remember_lines(text, output) if problems.empty?
+    CACHE.store(model, cache_text, output)
+    # 話者に合わせた訳は、話者の分からない別の行の完全一致に使わない
+    remember_lines(text, output) if problems.empty? && !dialogue
     label = problems.empty? ? model : "#{model} (#{problems.length} problems)"
   end
 
@@ -419,7 +501,7 @@ def translate(source_text)
   end
 
   # 行数が合わなければ部分合成を諦めて全文を訳す
-  output, = translate_with_llm(model, source_text, upstream)
+  output, = translate_with_llm(model, source_text, upstream, dialogue_for(source_text))
   [output, model]
 end
 
@@ -513,6 +595,7 @@ warn "listening on http://#{LISTEN_HOST}:#{LISTEN_PORT}/v1/chat/completions"
 warn "upstream #{UPSTREAM} model=#{MODEL}#{SHORT_MODEL.empty? ? '' : " short=#{SHORT_MODEL}"}"
 warn "long upstream #{LONG_UPSTREAM.uri} model=#{LONG_MODEL} min_chars=#{LONG_MIN_CHARS}" unless LONG_MODEL.empty?
 warn "dictionary #{DICTIONARY_PATH} memory=#{DICTIONARY.memory_size} terms=#{DICTIONARY.term_size} examples=#{DICTIONARY.example_size} session=#{DICTIONARY.session_size} cache=#{CACHE.size}"
+warn "context #{PLUGINS} lines=#{CONTEXT.row_count} overrides=#{CONTEXT.override_count.to_i} characters=#{CHARACTERS} player=#{PLAYER_SEX.empty? ? 'any' : PLAYER_SEX}"
 warn "dump requests to #{DUMP_PATH}" unless DUMP_PATH.to_s.empty?
 
 trap("INT") do
