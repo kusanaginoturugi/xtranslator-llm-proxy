@@ -290,3 +290,14 @@ Handoff:
 - Unicode 18.0のUnihanから、日本語の出典・読み・字体情報がない簡体字6,085文字を抽出し、LLM出力と既存キャッシュの検証に追加した。模擬上流の `死亡之岛` に対して502を確認した。
 - Vominheim SSTの `Isle Of Death → 死亡之岛` を削除した。Ordinator SSTは品質再点検までxTranslatorの設定で無効化し、辞書を88,910件に再生成した。元SSTと設定のバックアップは辞書リポジトリの作業記録を参照。
 - `xtranslator-glossary.local.tsv` の追加5行は空白区切りで無効だったため、訳語を保ったままタブ区切りに修正した。
+
+## 2026-12-12：プラグインからセリフのコンテキストを取る（`scripts/esp-context.rb`）
+
+- xTranslator は話者を API に送らないので、プラグイン（.esp）を直接読んで、原文ごとのコンテキスト表（JSONL）を作るようにした。
+  `lib/esp.rb` はレコードとサブレコードを読むだけの最小の読み手（書き込みはしない）。
+- 1 行ごとに：レコードと欄（`INFO:NAM1` は NPC のセリフ、`INFO:RNAM` と `DIAL:FULL` は主人公の選択肢）、
+  話者（`CTDA` の `GetIsID`・`GetIsSex`・`GetIsVoiceType`・`GetInFaction`。話す側＝subject に掛かる条件だけ）、
+  NPC の性別（`ACBS` の印）と声の種類（`VTCK` → `VTYP`）、話題（`DIAL`）、同じ話題の前後のセリフ。`--translated` で訳したあとの文字も並べる。
+- 本編の NPC は `--master Skyrim.esm` で引く（`NPC_`・`VTYP` だけ読むので 1 秒かからない）。
+- 『Sofia Follower』2.51 のセリフ 1,464 行：Sofia の `GetIsID` 1,220 行、Sofia の声の種類 103 行、Sofia を含む複数 38 行、本編の NPC 99 行、手がかりなし 4 行。
+  10 月の訳（コンテキストなし）では、女性の Sofia のセリフ 165 行に「俺」「〜ぜ」「〜だぞ」などの男言葉が入っていた（正規表現で数えた目安）。
