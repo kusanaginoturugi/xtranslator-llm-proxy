@@ -1,5 +1,13 @@
 # Work Log
 
+## 2026-12-15 旧 llama-openai-proxy の片付け
+
+- 旧 `~/src/llama-openai-proxy` に残っていた作業を、ブランチ `archive/llama-openai-proxy-wip-2026-10` に入れて push してから、旧フォルダと symlink `~/.local/bin/llama-openai-proxy.rb` を消した。旧ユニット（`llama-openai-proxy.service`、`llama-openai-proxy-dict.{path,service}`）も止めて消した。
+- ブランチの中身（main には入っていない。名前を変えたときに移しそびれた）:
+  - `75d8056`（2026-10-02、push していなかったコミット）: `XTRANSLATOR_KEEPALIVE`。訳が終わらないうちに 200 と chunked のヘッダーを返し、空白を流して xTranslator の約 20 秒の切断を避ける。実機で 32〜33 秒の本が反映された。
+  - `62bf38a`（2026-10-03 の未コミット分）: 長い行の分割（`translate_chunked`）、タグや混在文の扱い（`translate_tagged`・`translate_mixed`）、用語の保護（`protect_terms`）、HUD への進み具合の表示、`test/long_translation_test.rb`。作りかけで、動作は未確認。
+- いまの main は、長文をクラウドに回す（`XTRANSLATOR_LONG_*`）ので 20 秒の切断に当たりにくい。ただ、クラウドがエラーのときやクラウドを使わない設定では、ローカルの長文で同じ切断が起きうる。必要になったら、keep-alive から main に移す。
+
 ## 2026-10-14 本編の固有名詞3件
 
 - `Evette San` は `エヴェット・サン`、`Dainty Sload` は `デインティ・スロード号`、`Wolfskull Cave` は `ウルフスカル洞窟` に統一。手動TSVに追加する。
@@ -72,7 +80,7 @@ Handoff:
 - 職場で同じ辞書を使って辞書ありを測る。辞書と 4070 の結果は非公開リポジトリ `kusanaginoturugi/xtranslator-llm-proxy-dict` にある（手順はその README）。
 - Benchmark は辞書ありを主にする（実運用は辞書あり。辞書を共有したので機材間で条件を揃えられる）。3060 の辞書ありがそろったら README の Benchmark を辞書ありの表に組み替え、辞書なしは素のモデル比較として残す。Cloudflare / Flash-Lite も職場にキーがあれば辞書ありで測る。
 - `llama.cpp-cuda-git` は b11223 固定版を入れている。`yay -Syu` で最新版に上がる。
-- 名前変更の移行が途中: 旧 `~/src/llama-openai-proxy` に未 push のコミット 1 件と未コミットの変更（README.md、docs/spec.md）が残っている。旧 symlink `~/.local/bin/llama-openai-proxy.rb` と旧ユニット（`llama-openai-proxy-dict.*`）も残っている。中身を確認してから片付ける。
+- ~~名前変更の移行が途中~~ → 2026-12-15 に片付けた（「2026-12-15 旧 llama-openai-proxy の片付け」）。
 
 ## 2026-10-05 名前を xtranslator-llm-proxy に変更
 
