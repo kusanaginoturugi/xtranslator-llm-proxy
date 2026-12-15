@@ -75,12 +75,16 @@ OpenAI_Key=no-key
 `Misc/ApiTranslator.txt`（xTranslator は書き戻さない。変更後は xTranslator 再起動）:
 
 ```txt
-OpenAI_CharLimit=6000
+OpenAI_CharLimit=40000
 OpenAI_ArrayLimit=2
 OpenAI_ArrayTimePause=0
 ```
 
 `OpenAI_CharLimit` を超える文字列は xTranslator が送る前に捨てる（「API の文字数上限を越えているため一部の文字列は無視されます」）。
+長文はプロキシが約 2000 文字ずつ翻訳し、辞書用語と改ページ・タグ・改行位置を検証してから結合する。
+`<L_F>` で改行を表す本は、タグを原文の位置に残して、その間の英文だけを訳す。
+検証で失敗した部分は原文のまま返し、キャッシュには入れない。
+長文の処理中は `cli-hud` に処理済み行数と経過秒数を表示する。終了時に表示を消し、完了または要確認を 5 秒だけ表示する。
 
 xTranslator は応答を約 20 秒しか待たない（設定項目なし）。ただしデータが届いている間は待つので、
 `XTRANSLATOR_KEEPALIVE`（サービスでは 5 秒）を設定すると、訳に時間がかかるときは先にヘッダーを返し、空白を流して接続を保つ。
@@ -104,6 +108,9 @@ xTranslator は辞書の完全一致だけ、残りは全部このプロキシ�
 
 プロキシは SST を直接読まない。`xtranslator_sst_glossary.rb --format jsonl` が書き出した
 `~/.local/share/llama-openai-proxy/dictionary.jsonl`（1 行 1 件、`source` / `target` / `file`）を読む。
+SST は xTranslator の項目単位で取り込み、改行を含む BOOK 本文も全文で 1 件として保持する。
+プロキシはまず項目の全文一致を探し、なければ本文中の行ごとにも辞書を引く。
+画面幅による折り返しは行の区切りに含めない。
 
 - 書き出し元: `~/.local/bin/_xTranslator/UserDictionaries/SkyrimSE/*_english_japanese.sst` 全部
   - `UserPrefs/SkyrimSE/prefs_vocab_english_japanese.ini` で `name|1` の辞書は除外、並び順が優先順。同じ原文は先勝ち
@@ -118,7 +125,7 @@ xTranslator は辞書の完全一致だけ、残りは全部このプロキシ�
 
 SST を保存するのは mod を訳し終えてからが多いので、それまでの訳をプロキシ自身が貯めて使い回す。
 
-- 検証を通った LLM の訳を 1 行ずつ `~/.local/share/llama-openai-proxy/session.jsonl` に追記する
+- 検証を通った LLM の訳を実際の改行で 1 行ずつ `~/.local/share/llama-openai-proxy/session.jsonl` に追記する（改行を含む BOOK 全文を 1 件としては登録しない）
 - 優先度は 手動 TSV ＞ スナップショット ＞ 作業中辞書。完全一致・用語・類似例文のすべてに使う
   - mod 固有の NPC 名やアイテム名を一度訳すと、以降の文ではその訳を用語として強制する
   - 類似例文 3 件のうち最大 2 件を作業中辞書から優先して選ぶ（`XTRANSLATOR_SESSION_EXAMPLE_LIMIT`）
@@ -138,13 +145,18 @@ scripts/try.sh 8091 < scripts/samples.txt
 | --- | --- | --- |
 | `XTRANSLATOR_LISTEN_PORT` | `8091` | |
 | `XTRANSLATOR_UPSTREAM` | `http://127.0.0.1:8080/v1/chat/completions` | |
+| `XTRANSLATOR_UPSTREAM_API_KEY` | 空 | 外部API用のBearerトークン。環境変数から渡し、リポジトリには保存しない |
+| `XTRANSLATOR_UPSTREAM_DISABLE_THINKING` | `0` | `1` で `chat_template_kwargs.enable_thinking=false` を送る。Cloudflare Gemma 4では必須 |
 | `XTRANSLATOR_MODEL` | `gemma-4-12b-it-qat-imatrix` | router の model ID（`/etc/llama.cpp/models.ini` のセクション名） |
 | `XTRANSLATOR_SHORT_MODEL` | 空 | 設定すると短文だけこのモデルへ。`--models-max 1` だと載せ替えが頻発するので非推奨 |
 | `XTRANSLATOR_TEMPERATURE` | `0` | |
 | `XTRANSLATOR_UPSTREAM_TIMEOUT` | `30` | 秒。read timeout は `これ + max_tokens/25` 秒。超えたら原文をそのまま返す |
 | `XTRANSLATOR_RETRIES` | `1` | 検証 NG 時の再試行回数 |
-| `XTRANSLATOR_CLIENT_BUDGET` | `18` | 秒。再試行してもこの時間に収まりそうなときだけ再試行する（xTranslator は約 20 秒で切断する） |
+| `XTRANSLATOR_CLIENT_BUDGET` | `18` | 秒。短文は、この時間に収まりそうなときだけ再試行する |
 | `XTRANSLATOR_KEEPALIVE` | `0` | 秒。訳がこれで終わらなければ先に `200` とヘッダー（chunked）を返し、同じ間隔で空白を流す。`0` で無効 |
+| `XTRANSLATOR_CHUNK_MAX_CHARS` | `2000` | 長文を分割する目安。0 で分割を無効化 |
+| `XTRANSLATOR_HUD_STATUS` | `~/.local/bin/hud-status` | 長文の進捗表示。空文字で無効 |
+| `XTRANSLATOR_HUD_MESSAGE` | `~/.local/bin/hud` | 完了通知。空文字で無効 |
 | `XTRANSLATOR_GLOSSARY_LIMIT` | `40` | プロンプトに入れる用語の上限 |
 | `XTRANSLATOR_EXAMPLE_LIMIT` | `3` | プロンプトに入れる類似例文の数（0 で無効） |
 | `XTRANSLATOR_CACHE` | `~/.cache/llama-openai-proxy/translations.jsonl` | 空文字で無効 |

@@ -17,6 +17,8 @@ def env(key, default) = ENV.fetch("XTRANSLATOR_#{key}", default)
 LISTEN_HOST = env("LISTEN_HOST", "127.0.0.1")
 LISTEN_PORT = env("LISTEN_PORT", "8091").to_i
 UPSTREAM = URI(env("UPSTREAM", "http://127.0.0.1:8080/v1/chat/completions"))
+UPSTREAM_API_KEY = env("UPSTREAM_API_KEY", "")
+UPSTREAM_DISABLE_THINKING = env("UPSTREAM_DISABLE_THINKING", "0") == "1"
 MODEL = env("MODEL", "gemma-4-12b-it-qat-imatrix")
 SHORT_MODEL = env("SHORT_MODEL", "")
 SHORT_MODEL_MAX_LINES = env("SHORT_MODEL_MAX_LINES", "2").to_i
@@ -38,7 +40,10 @@ GLOSSARY_LIMIT = env("GLOSSARY_LIMIT", "40").to_i
 EXAMPLE_LIMIT = env("EXAMPLE_LIMIT", "3").to_i
 SESSION_EXAMPLE_LIMIT = env("SESSION_EXAMPLE_LIMIT", "2").to_i
 CACHE_PATH = env("CACHE", File.expand_path("~/.cache/llama-openai-proxy/translations.jsonl"))
-PROMPT_VERSION = "3"
+PROMPT_VERSION = "4"
+CHUNK_MAX_CHARS = env("CHUNK_MAX_CHARS", "2000").to_i
+HUD_STATUS = env("HUD_STATUS", File.expand_path("~/.local/bin/hud-status"))
+HUD_MESSAGE = env("HUD_MESSAGE", File.expand_path("~/.local/bin/hud"))
 
 DICTIONARY = Dictionary.new(
   snapshot: DICTIONARY_PATH,
@@ -123,7 +128,7 @@ CACHE = TranslationCache.new(CACHE_PATH)
 
 # ---- prompt ----
 
-def build_prompt(text, terms, examples, problems = [])
+def build_prompt(text, terms, examples, problems = [], protected_terms = {})
   sections = []
   sections << <<~RULES.chomp
     You are a professional English (en) to Japanese (ja) translator for the video game #{GAME_TITLE}.
@@ -131,12 +136,22 @@ def build_prompt(text, terms, examples, problems = [])
     Produce only the Japanese translation, without any additional explanations or commentary.
     Keep exactly the same number of lines as the source text.
     Keep angle-bracket placeholders such as <mag>, <dur> and <Alias=Player> exactly as they are.
+    Keep [pagebreak] markers exactly as they are.
     For titles, spell names, effect names, item names, and noun phrases, output a Japanese noun phrase, not a full sentence.
   RULES
+
+  if protected_terms.any?
+    sections << "Keep numbered markers such as [[TERM_1]] exactly as they are, in the same line and order. They will be replaced with the glossary translations after your response."
+  end
 
   unless terms.empty?
     sections << "Glossary. Always use these exact Japanese terms:\n" +
                 terms.map { |t| "#{t[:source]} = #{t[:target]}" }.join("\n")
+  end
+
+  unless protected_terms.empty?
+    sections << "Fixed terms (keep the marker in your output):\n" +
+                protected_terms.map { |marker, target| "#{marker} = #{target}" }.join("\n")
   end
 
   unless examples.empty?
@@ -227,12 +242,21 @@ def normalize_ja(text) = text.to_s.gsub(/[\s・=＝]/, "")
 
 def problems_in(output, source_text, terms)
   problems = []
-  source_lines = source_text.split(/\r?\n/, -1).length
-  output_lines = output.split(/\r?\n/, -1).length
-  problems << "The source has #{source_lines} lines but the translation has #{output_lines} lines." if source_lines != output_lines
+  problems << "Remove unresolved glossary markers." if output.match?(/\[\[TERM_\d+\]\]/)
+  source_lines = source_text.split(/\r?\n/, -1)
+  output_lines = output.split(/\r?\n/, -1)
+  problems << "The source has #{source_lines.length} lines but the translation has #{output_lines.length} lines." if source_lines.length != output_lines.length
 
   missing_tags = angle_tags(source_text).tally.select { |tag, n| output.scan(tag).length < n }.keys
   problems << "Keep these placeholders: #{missing_tags.join(' ')}" unless missing_tags.empty?
+  if source_lines.length == output_lines.length && source_lines.each_index.any? do |i|
+       angle_tags(source_lines[i]).tally != angle_tags(output_lines[i]).tally
+     end
+    problems << "Keep angle-bracket tags on their original lines."
+  end
+  source_pagebreaks = source_lines.map { |line| line.scan("[pagebreak]").length }
+  output_pagebreaks = output_lines.map { |line| line.scan("[pagebreak]").length }
+  problems << "Keep all [pagebreak] markers on their original lines." if source_pagebreaks != output_pagebreaks
 
   terms.each do |t|
     next if normalize_ja(output).include?(normalize_ja(t[:target]))
@@ -254,6 +278,34 @@ def problems_in(output, source_text, terms)
   problems
 end
 
+def protect_terms(text)
+  hits = DICTIONARY.term_occurrences(text, limit: GLOSSARY_LIMIT)
+  markers = {}
+  by_source = {}
+  protected = +""
+  offset = 0
+
+  hits.each do |hit|
+    entry = hit[:entry]
+    key = Dictionary.term_key(entry[:source])
+    marker = by_source[key] ||= "[[TERM_#{by_source.length + 1}]]"
+    markers[marker] = entry[:target]
+    protected << text[offset...hit[:start]] << marker
+    offset = hit[:finish]
+  end
+
+  protected << text[offset..]
+  [protected, markers]
+end
+
+def marker_problems(output, source_text)
+  expected = source_text.split("\n", -1).map { |line| line.scan(/\[\[TERM_\d+\]\]/) }
+  actual = output.split("\n", -1).map { |line| line.scan(/\[\[TERM_\d+\]\]/) }
+  return [] if expected == actual
+
+  ["Keep every numbered marker on its original line and in its original order."]
+end
+
 # ---- upstream ----
 
 class UpstreamError < StandardError
@@ -270,15 +322,18 @@ def upstream_chat(model, prompt, max_tokens)
   post = Net::HTTP::Post.new(UPSTREAM)
   post["Content-Type"] = "application/json"
   post["Accept"] = "application/json"
-  post.body = JSON.dump(
+  post["Authorization"] = "Bearer #{UPSTREAM_API_KEY}" unless UPSTREAM_API_KEY.empty?
+  payload = {
     model: model,
     messages: [{ role: "user", content: prompt }],
     temperature: TEMPERATURE,
     max_tokens: max_tokens,
     stream: false
-  )
+  }
+  payload[:chat_template_kwargs] = { enable_thinking: false } if UPSTREAM_DISABLE_THINKING
+  post.body = JSON.dump(payload)
 
-  Net::HTTP.start(UPSTREAM.host, UPSTREAM.port) do |http|
+  Net::HTTP.start(UPSTREAM.host, UPSTREAM.port, use_ssl: UPSTREAM.scheme == "https") do |http|
     if UPSTREAM_TIMEOUT.positive?
       # 長文は生成に時間がかかるので、最悪 25 tok/s として read timeout を延ばす
       http.open_timeout = UPSTREAM_TIMEOUT
@@ -291,37 +346,224 @@ end
 
 # LLM で訳す。問題があれば指摘付きで再試行し、問題の少ない方を採る。
 # 戻り値: [訳文, 残った問題]
-def translate_with_llm(model, text)
+def translate_with_llm(model, text, lock_terms: false)
   terms = DICTIONARY.match_terms(text, limit: GLOSSARY_LIMIT)
+  prompt_text, markers = lock_terms ? protect_terms(text) : [text, {}]
   examples = DICTIONARY.similar_examples(text, limit: EXAMPLE_LIMIT, session_limit: SESSION_EXAMPLE_LIMIT)
-  max_tokens = (text.length * 3).clamp(64, 8192)
+  max_tokens = (prompt_text.length * 3).clamp(64, 8192)
   best = nil
   problems = []
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
   (RETRIES + 1).times do |attempt|
-    prompt = build_prompt(text, terms, examples, problems)
+    prompt = build_prompt(prompt_text, lock_terms ? [] : terms, examples, problems, markers)
     log_verbose("---- upstream prompt #{model} (attempt #{attempt + 1}) ----", prompt)
 
     response = upstream_chat(model, prompt, max_tokens)
     raise UpstreamError.new(response.code.to_i, response.body) unless response.code.to_i == 200
 
     content = JSON.parse(response.body).dig("choices", 0, "message", "content").to_s
-    output = sanitize(content, text)
-    problems = problems_in(output, text, terms)
+    output = sanitize(content, prompt_text)
+    problems = marker_problems(output, prompt_text)
+    output = markers.reduce(output) { |translated, (marker, target)| translated.gsub(marker, target) }
+    problems.concat(problems_in(output, text, terms))
     log_verbose("---- llama.cpp output (attempt #{attempt + 1}) ----", content, "problems: #{problems.inspect}")
 
     best = [output, problems] if best.nil? || problems.length < best[1].length
     break if problems.empty?
 
     elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-    if elapsed * (attempt + 2) / (attempt + 1) > CLIENT_BUDGET
+    if !lock_terms && elapsed * (attempt + 2) / (attempt + 1) > CLIENT_BUDGET
       log_verbose("skip retry: #{elapsed.round(1)}s elapsed, budget #{CLIENT_BUDGET}s")
       break
     end
   end
 
   best
+end
+
+def translate_chunked(model, lines, resolved, progress: nil)
+  problems_count = 0
+  translated_count = 0
+  cache_hits = 0
+  index = 0
+
+  while index < lines.length
+    if resolved[index]
+      index += 1
+      next
+    end
+
+    indices = []
+    size = 0
+    while index < lines.length && !resolved[index]
+      additional = lines[index].length + (indices.empty? ? 0 : 1)
+      break if !indices.empty? && size + additional > CHUNK_MAX_CHARS
+
+      indices << index
+      size += additional
+      index += 1
+    end
+
+    source = indices.map { |i| lines[i] }.join("\n")
+    pieces = indices.length == 1 ? split_long_line(source, CHUNK_MAX_CHARS) : [source]
+    outputs = pieces.map do |piece|
+      output, count, hit = translate_piece(model, piece)
+      problems_count += count
+      cache_hits += 1 if hit
+      translated_count += 1
+      output
+    end
+    output = outputs.join
+
+    translated = output.split("\n", -1)
+    if translated.length != indices.length
+      problems_count += 1
+      translated = indices.map { |i| lines[i] }
+    end
+    indices.each_with_index { |line_index, i| resolved[line_index] = translated[i] }
+    progress[:done] = indices.last + 1 if progress
+  end
+
+  label = cache_hits == translated_count ? "cache" : model
+  label += " (#{problems_count} problems)" if problems_count.positive?
+  [resolved.join("\n"), "chunked #{label}"]
+end
+
+def translatable_fragment?(text)
+  text.match?(/[A-Za-z]/) &&
+    !japanese_text?(text) &&
+    !text.match?(/\A<[^<>]+>\z/) &&
+    !text.strip.match?(/\A\[pagebreak\]\z/i)
+end
+
+def japanese_text?(text)
+  text.match?(/[\p{Hiragana}\p{Katakana}\p{Han}]/)
+end
+
+def english_text?(text)
+  text.gsub(/<[^<>]*>|\[pagebreak\]/i, " ").match?(/[A-Za-z]{2,}/)
+end
+
+def mixed_prose?(text)
+  return false unless japanese_text?(text)
+
+  plain = text.gsub(/<[^<>]*>|\[pagebreak\]/i, " ")
+  Dictionary.words(plain).count { |word| word.match?(/[a-z]{2}/i) } >= 5
+end
+
+def translate_mixed(model, lines, progress: nil)
+  review_count = 0
+  resolved = lines.map do |line|
+    if japanese_text?(line)
+      review_count += 1 if mixed_prose?(line)
+      line
+    elsif !english_text?(line)
+      line
+    else
+      DICTIONARY.lookup(line)
+    end
+  end
+
+  return [lines.join("\n"), "Japanese unchanged"] if resolved.all?
+
+  _output, label = translate_chunked(model, lines, resolved, progress: progress)
+  lines.each_index do |i|
+    next if japanese_text?(lines[i]) || !english_text?(lines[i])
+    next unless resolved[i] == lines[i] && lines[i].length <= 160
+
+    resolved[i], = translate_piece(model, lines[i])
+  end
+  remaining = lines.each_index.count do |i|
+    !japanese_text?(lines[i]) && english_text?(lines[i]) && resolved[i] == lines[i]
+  end
+  label = label.sub(/ \(\d+ problems\)\z/, "")
+  label += " (#{remaining + review_count} problems)" if remaining + review_count > 0
+  progress[:done] = lines.length if progress
+  [resolved.join("\n"), "mixed #{label}"]
+end
+
+def tagged_fragments(text)
+  text.split(/(<[^<>]+>|\[pagebreak\])/i)
+end
+
+def translate_tagged(model, lines, resolved, progress: nil)
+  problems_count = 0
+  review_count = 0
+  translated_count = 0
+  cache_hits = 0
+  progress[:unit] = "区間" if progress
+  progress[:total] = lines.each_index.sum do |i|
+    resolved[i] ? 0 : tagged_fragments(lines[i]).count { |part| translatable_fragment?(part) }
+  end if progress
+
+  lines.each_index do |i|
+    next if resolved[i]
+
+    parts = tagged_fragments(lines[i]).map do |part|
+      review_count += 1 if mixed_prose?(part)
+      next part unless translatable_fragment?(part)
+      if (known = DICTIONARY.lookup(part))
+        next known
+      end
+
+      pieces = split_long_line(part, CHUNK_MAX_CHARS)
+      pieces.map do |piece|
+        output, count, hit = translate_piece(model, piece)
+        problems_count += count
+        cache_hits += 1 if hit
+        translated_count += 1
+        output
+      end.join
+    ensure
+      progress[:done] += 1 if progress && translatable_fragment?(part)
+    end
+    resolved[i] = parts.join
+  end
+
+  label = cache_hits == translated_count ? "cache" : model
+  label += " (#{problems_count + review_count} problems)" if problems_count + review_count > 0
+  [resolved.join("\n"), "tagged #{label}"]
+end
+
+def split_long_line(text, max_chars)
+  pieces = []
+  rest = text.dup
+  while rest.length > max_chars
+    cut = nil
+    rest[0, max_chars].to_enum(:scan, /[ \t]+/).each do
+      match = Regexp.last_match
+      position = match.end(0)
+      cut = position if position >= max_chars / 2 &&
+                        rest[0...position].count("<") == rest[0...position].count(">")
+    end
+    cut ||= max_chars
+    if rest[0...cut].count("<") != rest[0...cut].count(">")
+      closing = rest.index(">", cut)
+      cut = closing + 1 if closing
+    end
+    pieces << rest.slice!(0, cut)
+  end
+  pieces << rest unless rest.empty?
+  pieces
+end
+
+def translate_piece(model, source)
+  cached = CACHE[model, source]
+  return [cached, 0, true] if cached
+
+  output, problems = translate_with_llm(model, source, lock_terms: true)
+  if problems.any? && angle_tags(source).empty? && !source.include?("[pagebreak]")
+    fallback, fallback_problems = translate_with_llm(model, source)
+    output, problems = fallback, fallback_problems if fallback_problems.length < problems.length
+  end
+  if problems.empty?
+    CACHE.store(model, source, output)
+    remember_lines(source, output)
+    [output, 0, false]
+  else
+    [source, problems.length, false]
+  end
 end
 
 # 検証を通った訳を 1 行ずつ作業中辞書へ。以降の用語・例文・完全一致に使われる。
@@ -334,18 +576,34 @@ def remember_lines(text, output)
 end
 
 # 1 リクエスト分を訳す。戻り値: [訳文, ログ用ラベル]
-def translate(source_text)
+def translate(source_text, progress: nil)
   DICTIONARY.refresh!
 
   whole = DICTIONARY.lookup(source_text)
   return [whole, "glossary"] if whole
 
   lines = source_text.split(/\r?\n/, -1)
+  if japanese_text?(source_text)
+    model = model_for_source_text(source_text)
+    if source_text.include?("<L_F>")
+      return translate_tagged(model, lines, Array.new(lines.length), progress: progress)
+    end
+    return translate_mixed(model, lines, progress: progress)
+  end
+
   resolved = lines.map { |line| line.strip.empty? ? line : DICTIONARY.lookup(line) }
   pending = lines.each_index.reject { |i| resolved[i] }
   return [resolved.join("\n"), "glossary"] if pending.empty?
 
   model = model_for_source_text(source_text)
+  return translate_tagged(model, lines, resolved, progress: progress) if source_text.include?("<L_F>")
+  if CHUNK_MAX_CHARS.positive? && source_text.length > CHUNK_MAX_CHARS
+    lines.each_with_index do |line, i|
+      resolved[i] = line if line.strip.match?(/\A(?:\[pagebreak\]|<[^<>]+>)\z/i)
+    end
+    return translate_chunked(model, lines, resolved, progress: progress)
+  end
+
   partial = pending.length < lines.count { |line| !line.strip.empty? }
   text = partial ? pending.map { |i| lines[i] }.join("\n") : source_text
 
@@ -354,9 +612,8 @@ def translate(source_text)
     label = "cache"
   else
     output, problems = translate_with_llm(model, text)
-    # temperature 0 なので再実行しても同じ結果。問題が残っても保存し、xTranslator が
-    # timeout で切った長文も次のリクエストで即返せるようにする
-    CACHE.store(model, text, output)
+    output = text if output.match?(/\[\[TERM_\d+\]\]/)
+    CACHE.store(model, text, output) if problems.empty?
     remember_lines(text, output) if problems.empty?
     label = problems.empty? ? model : "#{model} (#{problems.length} problems)"
   end
@@ -431,22 +688,52 @@ def upstream_timeout_error?(error)
   error.is_a?(Net::OpenTimeout) || error.is_a?(Net::ReadTimeout)
 end
 
+def hud_status(action, text = nil)
+  return unless File.executable?(HUD_STATUS)
+
+  args = [HUD_STATUS, action, "xtranslator"]
+  args << text if text
+  system(*args, out: File::NULL, err: File::NULL)
+end
+
+def hud_notice(text)
+  return unless File.executable?(HUD_MESSAGE)
+
+  system(HUD_MESSAGE, text, out: File::NULL, err: File::NULL)
+end
+
+def hud_progress(progress, started)
+  elapsed = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to_i
+  hud_status("set", "xTranslator 翻訳中 #{progress[:done]}/#{progress[:total]}#{progress.fetch(:unit, '行')} · #{elapsed}秒")
+end
+
 # xTranslator は約 20 秒で切断するので、長くかかる訳の間は空白 (JSON の前に置いても有効) を流す。
 # ヘッダーを送ったら block を呼ぶ。切断されても訳は最後まで作ってキャッシュに入れる。
 def translate_keeping_alive(sock, source_text)
-  return translate(source_text) unless KEEPALIVE.positive?
-
-  worker = Thread.new { translate(source_text) }
-  worker.report_on_exception = false
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  progress = if CHUNK_MAX_CHARS.positive? && source_text.length > CHUNK_MAX_CHARS && File.executable?(HUD_STATUS)
+               { done: 0, total: source_text.split("\n", -1).length }
+             end
+  hud_progress(progress, started) if progress
+
+  unless KEEPALIVE.positive?
+    result = translate(source_text, progress: progress)
+    hud_notice(result[1].include?("problems") ? "xTranslator 翻訳完了・要確認" : "xTranslator 翻訳完了") if progress
+    return result
+  end
+
+  worker = Thread.new { translate(source_text, progress: progress) }
+  worker.report_on_exception = false
+  streaming_started = false
 
   until worker.join(KEEPALIVE)
+    hud_progress(progress, started) if progress
     begin
-      unless started.nil?
+      unless streaming_started
         sock.write STREAM_HEAD
         yield
         warn "keepalive: streaming after #{(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(1)}s"
-        started = nil
+        streaming_started = true
       end
       write_chunk(sock, " ")
     rescue => e
@@ -457,7 +744,14 @@ def translate_keeping_alive(sock, source_text)
     end
   end
 
-  worker.value
+  result = worker.value
+  hud_notice(result[1].include?("problems") ? "xTranslator 翻訳完了・要確認" : "xTranslator 翻訳完了") if progress
+  result
+rescue
+  hud_notice("xTranslator 翻訳失敗") if progress
+  raise
+ensure
+  hud_status("clear") if progress
 end
 
 # ---- logging ----
@@ -495,6 +789,8 @@ end
 
 # ---- main ----
 
+if $PROGRAM_NAME == __FILE__
+hud_status("clear")
 if WARMUP
   Thread.new do
     upstream_chat(MODEL, "Translate into Japanese: Hello", 4)
@@ -580,4 +876,5 @@ loop do
   ensure
     sock.close
   end
+end
 end

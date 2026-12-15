@@ -96,37 +96,52 @@ class Dictionary
   # 1 語の用語は、原文側で大文字始まり かつ 訳がカタカナを含む（固有名詞の音訳）ときだけ採用する。
   # パーク名などのタイトルケース ("Stand Your Ground") で "Your = あなたの" を拾わないため。
   def match_terms(text, limit: 40)
+    term_occurrences(text, limit: limit).map { |hit| hit[:entry] }.uniq
+  end
+
+  def term_occurrences(text, limit: 40)
     text = Dictionary.mask_tags(text).tr("’", "'")
     tokens = []
-    text.scan(WORD_RE) { tokens << [Regexp.last_match[0], Regexp.last_match.begin(0)] }
+    text.scan(WORD_RE) { tokens << [Regexp.last_match[0], Regexp.last_match.begin(0), Regexp.last_match.end(0)] }
     lowered = tokens.map { |word, _| word.downcase }
 
-    found = {}
+    selected = {}
+    occurrences = []
     i = 0
     while i < tokens.length
       hit = nil
       [@max_term_words, tokens.length - i].min.downto(1) do |n|
         entry = @terms[lowered[i, n].join(" ")]
         next unless entry
+        if n == 1
+          before = i.positive? && text[tokens[i - 1][2]...tokens[i][1]].match?(/\A\s*[-‐‑–—]\s*\z/)
+          after = i + 1 < tokens.length && text[tokens[i][2]...tokens[i + 1][1]].match?(/\A\s*[-‐‑–—]\s*\z/)
+          next if before || after
+        end
         next if n == 1 && !entry[:local] && !(tokens[i][0].match?(/\A[[:upper:]]/) && entry[:target].match?(/\p{Katakana}/))
         # 2 語目以降は大文字小文字まで一致したときだけ（"an Imperial sword" を "Imperial Sword" にしない）
         next if n > 1 && !entry[:local] && tokens[i + 1, n - 1].map(&:first) != entry[:words].drop(1)
         # 全部小文字の句 ("pick up") は一般的な言い回しなので用語にしない
         next if n > 1 && !entry[:local] && tokens[i, n].none? { |word, _| word.match?(/\A[[:upper:]]/) }
+        next if text[tokens[i][1]...tokens[i + n - 1][2]].match?(/[\n<>]/)
 
         hit = [entry, n]
         break
       end
 
       if hit
-        found[Dictionary.term_key(hit[0][:source])] ||= hit[0]
+        key = Dictionary.term_key(hit[0][:source])
+        selected[key] ||= hit[0] if selected.key?(key) || selected.length < limit
+        if selected.key?(key)
+          occurrences << { entry: hit[0], start: tokens[i][1], finish: tokens[i + hit[1] - 1][2] }
+        end
         i += hit[1]
       else
         i += 1
       end
     end
 
-    found.values.first(limit)
+    occurrences
   end
 
   # 原文と珍しい単語を多く共有する既訳を返す。文体と固有名詞の訳し方を揃える用。
@@ -233,6 +248,7 @@ class Dictionary
 
   def add(source, target, local, session: false)
     return if source.empty? || target.empty? || target == "-" || source == target
+    return if target.match?(/\[\[TERM_\d+\]\]/)
 
     first = !@memory.key?(source)
     @memory[source] ||= target
